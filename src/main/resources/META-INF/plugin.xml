@@ -1,7 +1,7 @@
 <idea-plugin>
     <id>me.sfclog.opencode</id>
     <name>OpenCode UI V2</name>
-    <version>2.0.13</version>
+    <version>2.0.14</version>
     <vendor url="https://github.com/logfournet">logatic</vendor>
 
     <icon>/META-INF/pluginIcon.svg</icon>
@@ -34,6 +34,17 @@
     ]]></description>
 
     <change-notes><![CDATA[
+      <p>2.0.14 - Support the reworked editor-based terminal introduced as the
+      default engine in IntelliJ Platform 2026.3. The plugin now picks the
+      engine at runtime: a <code>TerminalHost</code> abstraction wraps the
+      classic JediTerm widget (2024.3 - 2025.x, still used as fallback) and the
+      reworked <code>com.intellij.terminal.frontend.*</code> terminal, created
+      through its public API via reflection so the plugin still compiles
+      against 2025.2 and loads unchanged on 2024.3+. Scroll buttons, plain and
+      <code>Shift</code>+wheel scrolling, ESC interrupt, file drop, paste and
+      process-tree cleanup now work on both engines. The reworked terminal is
+      created with <code>shouldAddToToolWindow(false)</code>, so the global
+      Terminal tool window is never touched.</p>
       <p>2.0.13 - Fix binary compatibility with IntelliJ Platform 2024.3
       (build 243) by creating the terminal widget via the public
       <code>TerminalToolWindowManager.createShellWidget</code> API instead of

@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "ai.opencode"
-version = "2.0.13"
+version = "2.0.14"
 
 repositories {
     mavenCentral()
@@ -34,6 +34,19 @@ intellijPlatform {
         }
 
         changeNotes = """
+            <h2>2.0.14</h2>
+            <ul>
+                <li>Support the reworked editor-based terminal that became the default
+                    engine in IntelliJ Platform 2026.3. A new <code>TerminalHost</code>
+                    abstraction picks the engine at runtime: the reworked
+                    <code>com.intellij.terminal.frontend.*</code> terminal on 2026.3+
+                    (reached through its public API by reflection, created with
+                    <code>shouldAddToToolWindow(false)</code> so the global Terminal
+                    tool window is never touched) and the classic JediTerm widget as the
+                    fallback for 2024.3 - 2025.x. Scroll buttons, wheel scrolling, ESC
+                    interrupt, file drop, paste and process-tree cleanup work on both
+                    engines.</li>
+            </ul>
             <h2>2.0.13</h2>
             <ul>
                 <li>Fix binary compatibility with IntelliJ Platform 2024.3 (build 243)

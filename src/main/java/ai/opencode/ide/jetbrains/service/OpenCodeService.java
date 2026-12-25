@@ -9,8 +9,12 @@ import ai.opencode.ide.jetbrains.patch.UnifiedPatch;
 import ai.opencode.ide.jetbrains.session.FileDiff;
 import ai.opencode.ide.jetbrains.session.SessionInfo;
 import ai.opencode.ide.jetbrains.session.SessionManager;
+import ai.opencode.ide.jetbrains.terminal.ClassicTerminalHost;
 import ai.opencode.ide.jetbrains.terminal.OpenCodeTerminalLinkFilter;
 import ai.opencode.ide.jetbrains.terminal.OpenCodeTerminalScrollSupport;
+import ai.opencode.ide.jetbrains.terminal.ReworkedTerminalHost;
+import ai.opencode.ide.jetbrains.terminal.TerminalEngineSupport;
+import ai.opencode.ide.jetbrains.terminal.TerminalHost;
 import ai.opencode.ide.jetbrains.ui.OpenCodeConnectDialog;
 import ai.opencode.ide.jetbrains.ui.OpenCodeSettingsConfigurable;
 import ai.opencode.ide.jetbrains.util.ServerConnection;
@@ -29,21 +33,16 @@ import com.intellij.openapi.vfs.LocalFileSystem;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.openapi.wm.ToolWindow;
 import com.intellij.openapi.wm.ToolWindowManager;
-import com.intellij.terminal.JBTerminalPanel;
 import com.intellij.terminal.ui.TerminalWidget;
 import com.intellij.ui.content.Content;
 import com.intellij.ui.content.ContentFactory;
 import com.intellij.ui.content.ContentManager;
 import com.intellij.util.concurrency.AppExecutorUtil;
-import com.jediterm.terminal.TerminalOutputStream;
-import com.jediterm.terminal.model.TerminalTextBuffer;
 import org.jetbrains.plugins.terminal.ShellTerminalWidget;
 import org.jetbrains.plugins.terminal.TerminalToolWindowManager;
 
 import java.awt.BorderLayout;
 import java.awt.event.KeyEvent;
-import java.awt.event.MouseWheelEvent;
-import java.awt.event.MouseWheelListener;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -107,7 +106,7 @@ public final class OpenCodeService implements Disposable {
 
     // Terminal UI: the OpenCode TUI lives in a docked ToolWindow panel (not an
     // editor tab), so the code editor stays visible alongside the agent.
-    private volatile ShellTerminalWidget terminalWidget;
+    private volatile TerminalHost terminalHost;
     private volatile JPanel terminalPanel;
     private volatile String cachedBinary;
     private final AtomicBoolean terminalCommandStarted = new AtomicBoolean(false);
@@ -118,7 +117,7 @@ public final class OpenCodeService implements Disposable {
      * processes when the IDE exits, so the TUI (and the turn it drives) used to
      * survive an IDE quit/reboot; we keep the handle and kill the tree on close.
      */
-    private volatile Process terminalProcess;
+    private volatile ProcessHandle terminalProcessHandle;
     /** JVM shutdown hook: stops the turn even on a hard IDE quit. */
     private volatile Thread shutdownHook;
 
@@ -353,7 +352,7 @@ public final class OpenCodeService implements Disposable {
 
     /** True when the OpenCode terminal widget has been created (panel exists). */
     public boolean hasTerminalUI() {
-        return terminalWidget != null;
+        return terminalHost != null;
     }
 
     /**
@@ -376,11 +375,16 @@ public final class OpenCodeService implements Disposable {
      * left an empty tab in the Terminal window and let it steal the component back,
      * so the OpenCode panel appeared and immediately went blank. We instead move the
      * terminal's {@link Content} itself into the OpenCode tool window, which keeps
-     * the widget (and its wrapper panel) owned by a single ContentManager.
+     * the widget (and its wrapper panel) owned by a single ContentManager.</p>
+     *
+     * <p>On 2026.3+ the reworked editor-based terminal is used instead
+     * ({@link ReworkedTerminalHost}); it creates its {@link Content} without
+     * adding anything to the global Terminal tool window, and the classic path
+     * stays as the fallback for 2024.3 - 2025.x.</p>
      */
     public synchronized JPanel ensureTerminal(ToolWindow toolWindow) {
         ToolWindow tw = toolWindow != null ? toolWindow : getToolWindow();
-        if (terminalWidget != null && terminalPanel != null) {
+        if (terminalHost != null && terminalPanel != null) {
             attachPanel(tw, terminalPanel);
             return terminalPanel;
         }
@@ -389,18 +393,44 @@ public final class OpenCodeService implements Disposable {
             // is created, so it must be applied before the widget is created.
             applyTerminalScrollback();
             String wd = project.getBasePath();
-            // requestFocus=false: do NOT activate the global Terminal tool window.
-            TerminalWidget created = createShellWidget(wd);
-            ShellTerminalWidget widget = ShellTerminalWidget.asShellJediTermWidget(created);
-            if (widget == null) throw new IllegalStateException("Terminal plugin returned a non-shell terminal widget");
-            OpenCodeTerminalLinkFilter.install(project, widget);
-            installEscIntercept(widget);
-            installWheelScroll(widget);
+            TerminalHost host = null;
+            Content terminalContent = null;
+
+            // 1) Reworked editor-based terminal, the default engine since 2026.3.
+            if (TerminalEngineSupport.isReworkedTerminalAvailable()) {
+                try {
+                    ReworkedTerminalHost rh = ReworkedTerminalHost.create(project, wd);
+                    host = rh;
+                    terminalContent = rh.getContent();
+                    LOG.info("OpenCode using the reworked terminal engine");
+                } catch (Throwable t) {
+                    LOG.warn("Reworked terminal unavailable, falling back to the classic engine", t);
+                }
+            }
+
+            // 2) Classic JediTerm fallback (2024.3 - 2025.x, and as a safety net).
+            if (host == null) {
+                // requestFocus=false: do NOT activate the global Terminal tool window.
+                TerminalWidget created = createShellWidget(wd);
+                ShellTerminalWidget widget = ShellTerminalWidget.asShellJediTermWidget(created);
+                if (widget == null) throw new IllegalStateException("Terminal plugin returned a non-shell terminal widget");
+                OpenCodeTerminalLinkFilter.install(project, widget);
+                terminalContent = moveTerminalContentInto(tw, widget);
+                host = new ClassicTerminalHost(widget, terminalContent);
+            }
+
+            installEscIntercept(host);
+            host.installWheelScroll();
 
             JPanel panel = null;
-            Content moved = moveTerminalContentInto(tw, widget);
-            if (moved != null) {
-                java.awt.Component comp = moved.getComponent();
+            if (terminalContent != null) {
+                if (host instanceof ClassicTerminalHost) {
+                    // Content was already moved into the target tool window by
+                    // moveTerminalContentInto; wrap its component for file drop.
+                } else {
+                    attachContent(tw, terminalContent);
+                }
+                java.awt.Component comp = terminalContent.getComponent();
                 if (comp instanceof JPanel) {
                     panel = (JPanel) comp;
                 } else if (comp != null) {
@@ -409,17 +439,16 @@ public final class OpenCodeService implements Disposable {
                 }
             }
             if (panel == null) {
-                // Older platform: createLocalShellWidget returns a detached widget.
                 panel = new JPanel(new BorderLayout());
-                panel.add(widget.getComponent(), BorderLayout.CENTER);
+                panel.add(host.getComponent(), BorderLayout.CENTER);
                 attachPanel(tw, panel);
             }
-            installFileDrop(panel, widget);
-            terminalWidget = widget;
+            installFileDrop(panel, host);
+            terminalHost = host;
             terminalPanel = panel;
             // Defer the command so the widget is attached to a visible component first.
             ApplicationManager.getApplication().invokeLater(this::startTerminalCommandIfNeeded);
-            LOG.info("OpenCode terminal panel created");
+            LOG.info("OpenCode terminal panel created (" + TerminalEngineSupport.describe() + " engine)");
         } catch (Throwable t) {
             LOG.warn("OpenCode terminal unavailable", t);
             notify("OpenCode", "Could not open the terminal panel: " + t.getMessage(),
@@ -483,6 +512,23 @@ public final class OpenCodeService implements Disposable {
         }
     }
 
+    /** Attach the terminal's own Content to the OpenCode tool window (idempotent). */
+    private void attachContent(ToolWindow tw, Content content) {
+        try {
+            if (tw == null) tw = getToolWindow();
+            if (tw == null) return;
+            ContentManager cm = tw.getContentManager();
+            for (Content c : cm.getContents()) {
+                if (c == content) return; // already attached
+            }
+            for (Content c : cm.getContents()) cm.removeContent(c, true);
+            cm.addContent(content);
+            cm.setSelectedContent(content, false);
+        } catch (Exception e) {
+            LOG.warn("Failed to attach terminal content", e);
+        }
+    }
+
     private void ensureTerminalOnEdt() {
         if (ApplicationManager.getApplication().isDispatchThread()) {
             ensureTerminal();
@@ -499,7 +545,7 @@ public final class OpenCodeService implements Disposable {
      * both the wrapping panel and the terminal component so a drop anywhere in
      * the panel works.
      */
-    private void installFileDrop(JPanel panel, ShellTerminalWidget widget) {
+    private void installFileDrop(JPanel panel, TerminalHost host) {
         javax.swing.TransferHandler handler = new javax.swing.TransferHandler() {
             @Override
             public boolean canImport(TransferSupport support) {
@@ -529,8 +575,7 @@ public final class OpenCodeService implements Disposable {
                         String text = sb.toString().trim();
                         ApplicationManager.getApplication().invokeLater(() -> {
                             try {
-                                TerminalOutputStream out = terminalOutput(widget);
-                                if (out != null) out.sendString(text, false);
+                                host.sendText(text);
                             } catch (Throwable t) {
                                 LOG.debug("file drop paste failed", t);
                             }
@@ -545,14 +590,14 @@ public final class OpenCodeService implements Disposable {
         };
         panel.setTransferHandler(handler);
         try {
-            widget.getComponent().setTransferHandler(handler);
+            host.getComponent().setTransferHandler(handler);
         } catch (Throwable ignored) {
         }
     }
 
     /** Copy the whole terminal buffer to the clipboard as a Markdown code block. */
     public void copyOutputAsMarkdown() {
-        ShellTerminalWidget w = terminalWidget;
+        TerminalHost w = terminalHost;
         if (w == null) return;
         try {
             String text = w.getText();
@@ -565,138 +610,52 @@ public final class OpenCodeService implements Disposable {
         }
     }
 
-    public void scrollPageUp()   { OpenCodeTerminalScrollSupport.send(terminalWidget, OpenCodeTerminalScrollSupport.Scroll.PAGE_UP); }
-    public void scrollPageDown() { OpenCodeTerminalScrollSupport.send(terminalWidget, OpenCodeTerminalScrollSupport.Scroll.PAGE_DOWN); }
-    public void scrollToTop()    { OpenCodeTerminalScrollSupport.send(terminalWidget, OpenCodeTerminalScrollSupport.Scroll.TOP); }
-    public void scrollToBottom() { OpenCodeTerminalScrollSupport.send(terminalWidget, OpenCodeTerminalScrollSupport.Scroll.BOTTOM); }
-
-    /**
-     * Non-deprecated writer for the terminal. The {@code JediTermWidget} terminal-starter
-     * accessor is deprecated in favour of the terminal output stream.
-     */
-    private static TerminalOutputStream terminalOutput(ShellTerminalWidget w) {
-        if (w == null) return null;
-        try {
-            return w.getTerminalPanel().getTerminalOutputStream();
-        } catch (Throwable t) {
-            return null;
-        }
-    }
+    public void scrollPageUp()   { OpenCodeTerminalScrollSupport.send(terminalHost, OpenCodeTerminalScrollSupport.Scroll.PAGE_UP); }
+    public void scrollPageDown() { OpenCodeTerminalScrollSupport.send(terminalHost, OpenCodeTerminalScrollSupport.Scroll.PAGE_DOWN); }
+    public void scrollToTop()    { OpenCodeTerminalScrollSupport.send(terminalHost, OpenCodeTerminalScrollSupport.Scroll.TOP); }
+    public void scrollToBottom() { OpenCodeTerminalScrollSupport.send(terminalHost, OpenCodeTerminalScrollSupport.Scroll.BOTTOM); }
 
     /**
      * Make ESC in the OpenCode panel interrupt the running turn instead of letting
      * IntelliJ move focus to the editor.
      *
-     * <p>The terminal panel installs an internal escape listener
-     * ({@code com.intellij.terminal.TerminalEscapeKeyListener}) that consumes ESC and
-     * calls {@code ToolWindowManager.activateEditorComponent()} unless the terminal is
-     * using the alternate screen buffer. The OpenCode TUI renders inline, so that
-     * listener always stole ESC and jumped to the editor. We register a "pre key event"
-     * handler, which runs <em>before</em> that listener: consuming the event there stops
-     * IntelliJ from hijacking ESC, and we forward the raw ESC byte to the TUI so it runs
-     * its own {@code session.interrupt} binding. This does not depend on the plugin's
-     * (eventually consistent) session tracking.
+     * <p>In the classic engine the terminal panel installs an internal escape
+     * listener that consumes ESC and calls {@code activateEditorComponent()}
+     * unless the alternate screen is active; the OpenCode TUI renders inline, so
+     * that listener stole ESC and jumped to the editor. Our key hook runs first:
+     * consuming the event stops IntelliJ from hijacking ESC and we forward the
+     * raw ESC byte to the TUI so it runs its own {@code session.interrupt}
+     * binding. This does not depend on the plugin's (eventually consistent)
+     * session tracking.
      */
-    private void installEscIntercept(ShellTerminalWidget widget) {
-        try {
-            JBTerminalPanel panel = widget.getTerminalPanel();
-            panel.addPreKeyEventHandler(e -> {
-                if (e.getID() != KeyEvent.KEY_PRESSED || e.getKeyCode() != KeyEvent.VK_ESCAPE) return;
-                // Stop IntelliJ's escape -> editor listener: it ignores consumed events.
-                e.consume();
-                // Forward the raw ESC byte so the TUI interrupts the running turn.
-                try {
-                    TerminalOutputStream out = terminalOutput(widget);
-                    if (out != null) out.sendBytes(new byte[]{0x1b}, false);
-                } catch (Throwable t) {
-                    LOG.debug("Could not forward ESC to the OpenCode TUI", t);
-                }
-            });
-        } catch (Throwable t) {
-            LOG.warn("Could not install ESC intercept on the OpenCode terminal", t);
-        }
-    }
-
-    /**
-     * Translates mouse-wheel events over the OpenCode TUI (alternate screen buffer)
-     * into the TUI's own scroll keybindings:
-     * <ul>
-     *   <li>Plain wheel: line scroll via {@code Ctrl+Alt+Y} / {@code Ctrl+Alt+E}
-     *       ({@code session.line.up} / {@code session.line.down}).</li>
-     *   <li>{@code Shift}+wheel (or block scroll): page scroll via {@code PageUp} /
-     *       {@code PageDown}.</li>
-     * </ul>
-     *
-     * <p>JediTerm registers its own {@link MouseWheelListener}s before this runs, and
-     * AWT delivers wheel events to all registered listeners regardless of
-     * {@code e.consume()}. We therefore snapshot, remove, and wrap the existing
-     * listeners so events outside the alternate screen buffer or with Ctrl/Alt/Meta
-     * modifiers (e.g. Ctrl+wheel font zoom) pass through untouched.
-     */
-    private void installWheelScroll(ShellTerminalWidget widget) {
-        try {
-            JBTerminalPanel panel = widget.getTerminalPanel();
-            MouseWheelListener[] existing = panel.getMouseWheelListeners();
-            for (MouseWheelListener l : existing) {
-                panel.removeMouseWheelListener(l);
+    private void installEscIntercept(TerminalHost host) {
+        host.addKeyHook(e -> {
+            if (e.getID() != KeyEvent.KEY_PRESSED || e.getKeyCode() != KeyEvent.VK_ESCAPE) return false;
+            // Forward the raw ESC byte so the TUI interrupts the running turn.
+            try {
+                host.sendBytes(new byte[]{0x1b});
+            } catch (Throwable t) {
+                LOG.debug("Could not forward ESC to the OpenCode TUI", t);
             }
-            panel.addMouseWheelListener(e -> {
-                boolean altBuffer = false;
-                try {
-                    TerminalTextBuffer buf = widget.getTerminalTextBuffer();
-                    altBuffer = buf != null && buf.isUsingAlternateBuffer();
-                } catch (Throwable ignored) {
-                }
-                int rotation = e.getWheelRotation();
-                boolean shouldIntercept = altBuffer
-                        && !e.isControlDown()
-                        && !e.isMetaDown()
-                        && !e.isAltDown()
-                        && rotation != 0;
-                if (!shouldIntercept) {
-                    for (MouseWheelListener l : existing) {
-                        l.mouseWheelMoved(e);
-                    }
-                    return;
-                }
-                boolean up = rotation < 0;
-                e.consume();
-                if (e.isShiftDown() || e.getScrollType() == MouseWheelEvent.WHEEL_BLOCK_SCROLL) {
-                    int pages = Math.min(Math.abs(rotation), 5);
-                    OpenCodeTerminalScrollSupport.send(
-                            widget,
-                            up ? OpenCodeTerminalScrollSupport.Scroll.PAGE_UP
-                                    : OpenCodeTerminalScrollSupport.Scroll.PAGE_DOWN,
-                            pages);
-                } else {
-                    int units = Math.abs(e.getUnitsToScroll());
-                    if (units == 0) units = Math.abs(rotation) * 3;
-                    int lines = Math.max(1, Math.min(units, 15));
-                    OpenCodeTerminalScrollSupport.send(
-                            widget,
-                            up ? OpenCodeTerminalScrollSupport.Scroll.LINE_UP
-                                    : OpenCodeTerminalScrollSupport.Scroll.LINE_DOWN,
-                            lines);
-                }
-            });
-        } catch (Throwable t) {
-            LOG.warn("Could not install wheel scroll on the OpenCode terminal", t);
-        }
+            return true;
+        });
     }
 
-    /** Launch {@code opencode} in the widget exactly once. */
+    /** Launch {@code opencode} in the terminal host exactly once. */
     private void startTerminalCommandIfNeeded() {
-        ShellTerminalWidget widget = terminalWidget;
-        if (widget == null) return;
+        TerminalHost host = terminalHost;
+        if (host == null) return;
         if (!terminalCommandStarted.compareAndSet(false, true)) return;
         try {
-            widget.executeCommand(buildOpenCodeCommand());
+            // Send the launch command as a shell line (the host runs the user's
+            // default shell; typing the command + Enter launches the TUI in it).
+            host.sendText(buildOpenCodeCommand() + "\r");
             terminalStartedAt = System.currentTimeMillis();
-            captureTerminalProcess(widget);
+            captureTerminalProcess(host);
             // The shell's process handle can appear slightly after the command is
             // sent; retry once so the tree can still be killed on close.
             try {
-                poller.schedule(() -> captureTerminalProcess(widget), 2, TimeUnit.SECONDS);
+                poller.schedule(() -> captureTerminalProcess(host), 2, TimeUnit.SECONDS);
             } catch (Throwable ignored) {
             }
         } catch (Throwable t) {
@@ -705,12 +664,12 @@ public final class OpenCodeService implements Disposable {
     }
 
     /** Remember the shell process so its whole tree can be killed on close. */
-    private void captureTerminalProcess(ShellTerminalWidget widget) {
+    private void captureTerminalProcess(TerminalHost host) {
         try {
-            com.jediterm.terminal.ProcessTtyConnector connector = widget.getProcessTtyConnector();
-            if (connector != null) {
-                terminalProcess = connector.getProcess();
-                LOG.info("OpenCode terminal process captured: " + terminalProcess);
+            ProcessHandle h = host.getProcessHandle();
+            if (h != null) {
+                terminalProcessHandle = h;
+                LOG.info("OpenCode terminal process captured: " + h.info().commandLine().orElse("pid " + h.pid()));
             }
         } catch (Throwable t) {
             LOG.debug("could not capture terminal process", t);
@@ -864,8 +823,8 @@ public final class OpenCodeService implements Disposable {
     public void restartTerminal() {
         ApplicationManager.getApplication().invokeLater(() -> {
             if (project.isDisposed()) return;
-            ShellTerminalWidget old = terminalWidget;
-            terminalWidget = null;
+            TerminalHost old = terminalHost;
+            terminalHost = null;
             terminalPanel = null;
             terminalCommandStarted.set(false);
             terminalStartedAt = 0;
@@ -959,13 +918,13 @@ public final class OpenCodeService implements Disposable {
         long sinceStart = System.currentTimeMillis() - terminalStartedAt;
         long bootWait = terminalStartedAt == 0 ? 0 : Math.max(0, 3500 - sinceStart);
         AppExecutorUtil.getAppExecutorService().execute(() -> {
-            ShellTerminalWidget widget = terminalWidget;
-            if (widget == null) return;
+            TerminalHost host = terminalHost;
+            if (host == null) return;
             ApplicationManager.getApplication().invokeLater(() -> {
                 if (project.isDisposed()) return;
                 try {
                     // Focus the terminal so the typed text is visible.
-                    final ShellTerminalWidget w = widget;
+                    final TerminalHost h = host;
                     final Project p = project;
                     ApplicationManager.getApplication().invokeLater(() -> {
                         try {
@@ -978,10 +937,10 @@ public final class OpenCodeService implements Disposable {
                         // Wait for the TUI to boot, then type (and optionally submit).
                         appScheduler().schedule(
                                 () -> ApplicationManager.getApplication().invokeLater(
-                                        () -> typeIntoTerminal(w, text, submit)),
+                                        () -> typeIntoTerminal(h, text, submit)),
                                 bootWait, TimeUnit.MILLISECONDS);
                     } else {
-                        typeIntoTerminal(w, text, submit);
+                        typeIntoTerminal(h, text, submit);
                     }
                 } catch (Exception e) {
                     LOG.debug("paste via terminal failed", e);
@@ -991,12 +950,10 @@ public final class OpenCodeService implements Disposable {
     }
 
     /** Send the text to the TUI and, when requested, press Enter shortly after. */
-    private void typeIntoTerminal(ShellTerminalWidget w, String text, boolean submit) {
+    private void typeIntoTerminal(TerminalHost w, String text, boolean submit) {
         if (project.isDisposed()) return;
         try {
-            TerminalOutputStream out = terminalOutput(w);
-            if (out == null) return;
-            out.sendString(text, false);
+            w.sendText(text);
             if (submit) {
                 // Let the TUI render the typed text (and close any @mention
                 // completion popup) before submitting, so Enter starts the
@@ -1005,8 +962,7 @@ public final class OpenCodeService implements Disposable {
                         () -> ApplicationManager.getApplication().invokeLater(() -> {
                             try {
                                 if (!project.isDisposed()) {
-                                    TerminalOutputStream out2 = terminalOutput(w);
-                                    if (out2 != null) out2.sendBytes(new byte[]{'\r'}, false);
+                                    w.sendBytes(new byte[]{'\r'});
                                 }
                             } catch (Throwable ignored) {
                             }
@@ -1028,11 +984,10 @@ public final class OpenCodeService implements Disposable {
         focusOrCreateTerminal();
         ApplicationManager.getApplication().invokeLater(() -> {
             if (project.isDisposed()) return;
-            ShellTerminalWidget widget = terminalWidget;
-            if (widget == null) return;
+            TerminalHost host = terminalHost;
+            if (host == null) return;
             try {
-                TerminalOutputStream out = terminalOutput(widget);
-                if (out != null) out.sendString(command + "\r", false);
+                host.sendText(command + "\r");
             } catch (Throwable t) {
                 LOG.debug("sendCommandToTerminal failed", t);
             }
@@ -1058,7 +1013,7 @@ public final class OpenCodeService implements Disposable {
 
     /** Called when the terminal panel was disposed (tool window closed for good / project close). */
     public void onTerminalDisposed() {
-        terminalWidget = null;
+        terminalHost = null;
         terminalPanel = null;
         terminalCommandStarted.set(false);
         terminalStartedAt = 0;
@@ -1441,9 +1396,9 @@ public final class OpenCodeService implements Disposable {
         listeners.clear();
         // Xóa bộ nhớ diffs
         lastDiffs.clear();
-        // Dispose the terminal widget if still alive.
-        ShellTerminalWidget w = terminalWidget;
-        terminalWidget = null;
+        // Dispose the terminal host if still alive.
+        TerminalHost w = terminalHost;
+        terminalHost = null;
         terminalPanel = null;
         terminalCommandStarted.set(false);
         terminalStartedAt = 0;
@@ -1500,29 +1455,28 @@ public final class OpenCodeService implements Disposable {
      * daemon is never a child of the IDE, so it is left alone.</p>
      */
     private void killTerminalProcessTree() {
-        Process p = terminalProcess;
-        terminalProcess = null;
-        if (p == null) return;
+        ProcessHandle h = terminalProcessHandle;
+        terminalProcessHandle = null;
+        if (h == null) return;
         try {
-            p.descendants().forEach(ProcessHandle::destroyForcibly);
+            h.descendants().forEach(ProcessHandle::destroyForcibly);
         } catch (Throwable ignored) {
         }
         try {
-            if (p.isAlive()) p.destroyForcibly();
+            if (h.isAlive()) h.destroyForcibly();
         } catch (Throwable ignored) {
         }
         LOG.info("OpenCode terminal process tree killed on close");
     }
 
-    /** Kill the process tree of a widget that is being replaced/disposed. */
-    private void killProcessOf(ShellTerminalWidget widget) {
-        if (widget == null) return;
+    /** Kill the process tree of a host that is being replaced/disposed. */
+    private void killProcessOf(TerminalHost host) {
+        if (host == null) return;
         try {
-            com.jediterm.terminal.ProcessTtyConnector c = widget.getProcessTtyConnector();
-            Process p = c == null ? null : c.getProcess();
-            if (p == null) return;
-            p.descendants().forEach(ProcessHandle::destroyForcibly);
-            if (p.isAlive()) p.destroyForcibly();
+            ProcessHandle h = host.getProcessHandle();
+            if (h == null) return;
+            h.descendants().forEach(ProcessHandle::destroyForcibly);
+            if (h.isAlive()) h.destroyForcibly();
         } catch (Throwable t) {
             LOG.debug("could not kill replaced terminal process", t);
         }

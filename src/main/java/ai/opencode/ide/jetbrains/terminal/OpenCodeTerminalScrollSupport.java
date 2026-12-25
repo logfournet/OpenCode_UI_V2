@@ -1,23 +1,22 @@
 package ai.opencode.ide.jetbrains.terminal;
 
 import com.intellij.openapi.diagnostic.Logger;
-import com.jediterm.terminal.Terminal;
-import com.jediterm.terminal.TerminalOutputStream;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.plugins.terminal.ShellTerminalWidget;
 
 import java.awt.event.KeyEvent;
 
 /**
  * Drives the OpenCode TUI's own scroll bindings.
  *
- * <p>The OpenCode TUI runs in the terminal's alternate screen, where JediTerm has
- * no scrollback at all ({@code TerminalTextBuffer.useAlternateBuffer(true)} swaps the
- * history storage out and {@code TerminalPanel.myScrollingEnabled} becomes false).
- * Scrolling therefore has to be requested from the TUI itself, using its global
- * line-scroll bindings ({@code Ctrl+Alt+Y} / {@code Ctrl+Alt+E}), its page bindings
+ * <p>The OpenCode TUI runs in the terminal's alternate screen, where there is no
+ * terminal scrollback at all (in the classic engine {@code TerminalTextBuffer}
+ * swaps its history storage out; in the reworked engine the alternate buffer is
+ * a separate editor without history). Scrolling therefore has to be requested
+ * from the TUI itself, using its global line-scroll bindings
+ * ({@code Ctrl+Alt+Y} / {@code Ctrl+Alt+E}), its page bindings
  * ({@code PageUp} / {@code PageDown}), and its edge bindings
- * ({@code Ctrl+G} / {@code Ctrl+Alt+G}, which work even while the prompt is focused).
+ * ({@code Ctrl+G} / {@code Ctrl+Alt+G}, which work even while the prompt is
+ * focused).</p>
  */
 public final class OpenCodeTerminalScrollSupport {
 
@@ -53,29 +52,25 @@ public final class OpenCodeTerminalScrollSupport {
     private OpenCodeTerminalScrollSupport() {
     }
 
-    /** Sends the TUI key sequence that performs {@code scroll} once. Safe no-op when the widget is gone. */
-    public static void send(@Nullable ShellTerminalWidget widget, Scroll scroll) {
-        send(widget, scroll, 1);
+    /** Sends the TUI key sequence that performs {@code scroll} once. Safe no-op when the host is gone. */
+    public static void send(@Nullable TerminalHost host, Scroll scroll) {
+        send(host, scroll, 1);
     }
 
     /**
      * Sends the TUI key sequence that performs {@code scroll}, repeated {@code repeat}
-     * times in a single write. Safe no-op when the widget is gone or {@code repeat <= 0}.
+     * times in a single write. Safe no-op when the host is gone or {@code repeat <= 0}.
      */
-    public static void send(@Nullable ShellTerminalWidget widget, Scroll scroll, int repeat) {
-        if (widget == null || scroll == null || repeat <= 0) return;
+    public static void send(@Nullable TerminalHost host, Scroll scroll, int repeat) {
+        if (host == null || scroll == null || repeat <= 0) return;
         try {
             byte[] unit;
             if (scroll.rawBytes != null) {
                 unit = scroll.rawBytes;
             } else {
-                Terminal terminal = widget.getTerminal();
-                if (terminal == null) return;
-                unit = terminal.getCodeForKey(scroll.vk, 0);
+                unit = host.encodeKey(scroll.vk);
             }
             if (unit == null || unit.length == 0) return;
-            TerminalOutputStream out = widget.getTerminalPanel().getTerminalOutputStream();
-            if (out == null) return;
             byte[] payload;
             if (repeat == 1) {
                 payload = unit;
@@ -85,7 +80,7 @@ public final class OpenCodeTerminalScrollSupport {
                     System.arraycopy(unit, 0, payload, i * unit.length, unit.length);
                 }
             }
-            out.sendBytes(payload, false);
+            host.sendBytes(payload);
         } catch (Throwable t) {
             LOG.debug("scroll key send failed", t);
         }
